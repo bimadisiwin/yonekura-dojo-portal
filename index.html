@@ -4559,6 +4559,7 @@ function mergeCloudStates(local, remote) {
   mergeDeletedArchiveIdsInto(primary, secondary);
   mergeArchivesInto(primary, secondary);
   mergeSposuruSettingsInto(primary, secondary);
+  mergeVoiceInboxInto(primary, secondary);
   applyDeletedArchiveIds(primary);
   dropArchivesMatchingLiveSeason(primary);
   // ピンは現行側を維持（マージで消えないようにする）
@@ -4568,6 +4569,26 @@ function mergeCloudStates(local, remote) {
   // updatedAt は内容が変わったときだけ進める（Date.now() すると起動のたび空 push になる）
   primary.updatedAt = Math.max(local.updatedAt || 0, remote.updatedAt || 0);
   return normalizeState(primary);
+}
+
+function mergeVoiceInboxInto(primary, secondary) {
+  var map = {};
+  function take(item) {
+    if (!item || !item.id || !item.text) return;
+    var prev = map[item.id];
+    if (!prev) {
+      map[item.id] = { id: item.id, text: item.text, addedAt: item.addedAt || 0 };
+      return;
+    }
+    if ((item.addedAt || 0) && (item.addedAt || 0) < prev.addedAt) prev.addedAt = item.addedAt;
+    if ((item.addedAt || 0) >= (prev.addedAt || 0) && item.text) prev.text = item.text;
+  }
+  (primary.voiceHoshitoriInbox || []).forEach(take);
+  (secondary && secondary.voiceHoshitoriInbox || []).forEach(take);
+  primary.voiceHoshitoriInbox = Object.keys(map).map(function(k) { return map[k]; });
+  var a = primary.voiceHoshitoriLastRun;
+  var b = secondary && secondary.voiceHoshitoriLastRun;
+  if (b && (!a || (b.at || 0) > (a.at || 0))) primary.voiceHoshitoriLastRun = b;
 }
 
 function mergeResultsFromInto(base, source) {
@@ -4602,6 +4623,7 @@ function mergeCloudStatesRemoteFirst(local, remote) {
   mergeDeletedArchiveIdsInto(merged, secondary);
   mergeArchivesInto(merged, secondary);
   mergeSposuruSettingsInto(merged, secondary);
+  mergeVoiceInboxInto(merged, secondary);
   applyDeletedArchiveIds(merged);
   dropArchivesMatchingLiveSeason(merged);
   if (hasPinnedLiveSeason(picked.primary)) {
@@ -11526,7 +11548,8 @@ function renderVoiceImportCard() {
       '<div class="voice-import-summary">新規 ' + nNew + " / 上書き " + nOver + " / 要確認 " + nConfirm + " / 入らない " + nSkip + "</div>" +
       list +
       '<div class="voice-import-actions">' +
-      '<button type="button" class="btn btn-primary btn-block" data-action="applyVoiceImport"' + (stale ? " disabled" : "") + ">チェックした試合を星取表に入れる</button>" +
+      '<button type="button" class="btn btn-primary btn-block" data-action="queueVoiceImport">この内容を23時の更新に入れる</button>' +
+      '<button type="button" class="btn btn-ghost btn-block" data-action="applyVoiceImport"' + (stale ? " disabled" : "") + ">チェックした試合を今すぐ入れる</button>" +
       '<button type="button" class="btn btn-ghost btn-block" data-action="clearVoiceImport">閉じる</button>' +
       "</div>";
   }
@@ -11536,12 +11559,14 @@ function renderVoiceImportCard() {
   var openAttr = (voiceImportDraft || voiceImportPreview) ? " open" : "";
   return '<details class="card no-print voice-import-card"' + openAttr + '>' +
     '<summary class="card-title">🎙 音声から星取を入れる</summary>' +
-    '<p class="voice-import-lead">Plaudの星取スキルの出力を貼ります。確認してからマスに入ります。すでに入っている結果は、上書きにチェックしたときだけ入れ替わります。</p>' +
+    '<p class="voice-import-lead">試合結果のメモを置いておくと、日本時間23時に空いているマスへ入ります。すでに入っている結果は置き換えません。23時にページを閉じていても、次に開いたときに入ります。</p>' +
+    renderVoiceInboxStatus() +
     archiveNote +
     '<textarea id="voiceImportText" class="voice-import-text" rows="6" placeholder="【星取】&#10;リーグ：プレリーグ&#10;&#10;ひかる 一本勝 だいと">' +
     esc(voiceImportDraft) + "</textarea>" +
     '<div class="voice-import-actions">' +
-    '<button type="button" class="btn btn-primary btn-block" data-action="previewVoiceImport">内容を確認</button>' +
+    '<button type="button" class="btn btn-primary btn-block" data-action="queueVoiceImport">23時の更新に入れる</button>' +
+    '<button type="button" class="btn btn-ghost btn-block" data-action="previewVoiceImport">内容を確認</button>' +
     '<button type="button" class="btn btn-ghost btn-block" data-action="copyPlaudHoshitoriSkill">Plaud用スキルをコピー</button>' +
     "</div>" +
     '<details class="voice-import-help"><summary>貼る形</summary><pre>【星取】\nリーグ：プレリーグ\n日付：2026-12-09\n\nひかる 一本勝 だいと\nえな 優勢勝 るあ\nそうすけ 引分 ゆいか</pre></details>' +
@@ -11650,6 +11675,159 @@ function copyPlaudHoshitoriSkillFallback(text, done) {
   try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
   document.body.removeChild(ta);
   done(!!ok);
+}
+
+function voiceInboxId(text) {
+  var s = String(text || "").replace(/\r\n/g, "\n").trim();
+  var h = 0;
+  var i;
+  for (i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return "vh-" + (h >>> 0).toString(16) + "-" + s.length;
+}
+
+function voiceJstParts(ms) {
+  var jst = new Date((ms || 0) + 9 * 60 * 60 * 1000);
+  return { y: jst.getUTCFullYear(), m: jst.getUTCMonth(), d: jst.getUTCDate(), h: jst.getUTCHours(), min: jst.getUTCMinutes() };
+}
+
+function voice2300Jst(y, m, d) {
+  return Date.UTC(y, m, d, 14, 0, 0);
+}
+
+function voiceDueAt(addedAt) {
+  var p = voiceJstParts(addedAt || 0);
+  var boundary = voice2300Jst(p.y, p.m, p.d);
+  if ((addedAt || 0) >= boundary) boundary = voice2300Jst(p.y, p.m, p.d + 1);
+  return boundary;
+}
+
+function voiceDueLabel(addedAt, now) {
+  var due = voiceDueAt(addedAt);
+  var today = voiceJstParts(now || Date.now());
+  var dueP = voiceJstParts(due);
+  if (dueP.y === today.y && dueP.m === today.m && dueP.d === today.d) return "今日 23:00";
+  var tomorrow = voiceJstParts(voice2300Jst(today.y, today.m, today.d) + 60 * 60 * 1000);
+  if (dueP.y === tomorrow.y && dueP.m === tomorrow.m && dueP.d === tomorrow.d) return "明日 23:00";
+  return dueP.y + "/" + (dueP.m + 1) + "/" + dueP.d + " 23:00";
+}
+
+function ensureVoiceInbox() {
+  if (!state.voiceHoshitoriInbox || !Array.isArray(state.voiceHoshitoriInbox)) state.voiceHoshitoriInbox = [];
+  return state.voiceHoshitoriInbox;
+}
+
+function renderVoiceInboxStatus() {
+  var inbox = (state && state.voiceHoshitoriInbox) || [];
+  var now = Date.now();
+  var last = state && state.voiceHoshitoriLastRun;
+  var lastHtml = "";
+  if (last && last.at) {
+    var lp = voiceJstParts(last.at);
+    lastHtml = '<p class="voice-import-lead">前回の23時更新: ' +
+      (lp.m + 1) + "/" + lp.d + " " + String(lp.h).padStart(2, "0") + ":" + String(lp.min).padStart(2, "0") +
+      "（日本時間） · 新規 " + (last.added || 0) + "件" +
+      (last.note ? " · " + esc(last.note) : "") + "</p>";
+  }
+  if (!inbox.length) {
+    return lastHtml + '<p class="voice-import-lead">23時待ちのメモはありません。</p>';
+  }
+  var rows = inbox.map(function(item) {
+    var line = String(item.text || "").trim().split("\n")[0] || "（空）";
+    return '<div class="voice-import-row"><span><span>' + esc(line) + '</span>' +
+      '<span class="voice-import-note ok">' + esc(voiceDueLabel(item.addedAt, now)) + " に空マスへ入れる</span></span>" +
+      '<button type="button" class="btn btn-ghost btn-sm" data-action="removeVoiceQueue" data-voice-queue-id="' + esc(item.id) + '">外す</button></div>';
+  }).join("");
+  return lastHtml + '<div class="voice-import-summary">23時待ち ' + inbox.length + "件</div>" + rows;
+}
+
+function queueVoiceImport() {
+  if (isMemberMode) return;
+  var ta = document.getElementById("voiceImportText");
+  var text = ta ? ta.value : voiceImportDraft;
+  voiceImportDraft = text;
+  text = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!text) {
+    showToast("星取のメモを貼り付けてください");
+    return;
+  }
+  var inbox = ensureVoiceInbox();
+  var id = voiceInboxId(text);
+  var found = false;
+  var i;
+  for (i = 0; i < inbox.length; i++) {
+    if (inbox[i] && inbox[i].id === id) { found = true; break; }
+  }
+  if (!found) inbox.push({ id: id, text: text, addedAt: Date.now() });
+  saveState(true);
+  previewVoiceImport();
+  showToast(found ? "同じメモはすでに23時待ちです" : ("23時の更新に入れました（" + voiceDueLabel(Date.now()) + "）"), { type: "ok", duration: 3200 });
+}
+
+function removeVoiceQueue(id) {
+  if (isMemberMode || !id) return;
+  state.voiceHoshitoriInbox = ensureVoiceInbox().filter(function(item) { return item && item.id !== id; });
+  saveState(true);
+  render();
+  showToast("23時の更新から外しました");
+}
+
+function liveLeagueById(id) {
+  var leagues = (state && state.leagues) || [];
+  var i;
+  for (i = 0; i < leagues.length; i++) {
+    if (leagues[i] && leagues[i].id === id) return leagues[i];
+  }
+  return null;
+}
+
+var voiceNightlyRunning = false;
+
+function applyDueVoiceHoshitori() {
+  if (isMemberMode || voiceNightlyRunning || !state) return { added: 0, notes: 0 };
+  var inbox = ensureVoiceInbox();
+  var now = Date.now();
+  var due = inbox.filter(function(item) { return item && item.text && voiceDueAt(item.addedAt) <= now; });
+  if (!due.length) return { added: 0, notes: 0 };
+  voiceNightlyRunning = true;
+  var added = 0;
+  var skipped = 0;
+  var sawNoLeague = false;
+  var year = parseInt(state.fiscalYear, 10) || voiceJstParts(now).y;
+  var leagueTouched = "";
+  due.forEach(function(item) {
+    var rows = parseVoiceHoshitori(item.text, state.leagues || [], { fallbackLeagueId: "", year: year });
+    var playedAt = voiceDueAt(item.addedAt);
+    rows.forEach(function(row) {
+      if (row.status === "no-league") sawNoLeague = true;
+      if (row.status !== "new" || !row.leagueId || !row.aId || !row.bId || !row.r) {
+        if (row && row.raw) skipped++;
+        return;
+      }
+      if (row.r !== "draw" && !row.winnerId) return;
+      var league = liveLeagueById(row.leagueId);
+      if (!league) return;
+      var result = row.r === "draw"
+        ? { r: "draw", w: null, playedAt: playedAt }
+        : { r: row.r, w: row.winnerId, playedAt: playedAt };
+      setResult(league, row.aId, row.bId, result);
+      added++;
+      leagueTouched = row.leagueId;
+    });
+  });
+  var dueIds = {};
+  due.forEach(function(item) { dueIds[item.id] = true; });
+  state.voiceHoshitoriInbox = inbox.filter(function(item) { return item && !dueIds[item.id]; });
+  state.voiceHoshitoriLastRun = {
+    at: now,
+    added: added,
+    note: added ? "" : (sawNoLeague ? "リーグ名が無いので入りませんでした" : "新しい空マスはありませんでした")
+  };
+  if (added && leagueTouched && !viewingArchiveId) currentLeagueId = leagueTouched;
+  voiceNightlyRunning = false;
+  saveState(true);
+  render();
+  showToast(added ? ("23時の更新で星取を" + added + "件入れました ✓") : "23時の更新: 新しく入る試合はありませんでした", { type: "ok", duration: 4000 });
+  return { added: added, notes: due.length, skipped: skipped };
 }
 
 function renderSeasonSettings() {
@@ -13224,6 +13402,8 @@ function handleAppTap(e) {
   else if (action === "setMarubatsu") setMarubatsu(target.getAttribute("data-mb-cat"), target.getAttribute("data-mb-idx"), target.getAttribute("data-mb-val"));
   else if (action === "pasteSposuruCsv") pasteSposuruCsv();
   else if (action === "previewVoiceImport") previewVoiceImport();
+  else if (action === "queueVoiceImport") queueVoiceImport();
+  else if (action === "removeVoiceQueue") removeVoiceQueue(target.getAttribute("data-voice-queue-id"));
   else if (action === "applyVoiceImport") applyVoiceImport();
   else if (action === "clearVoiceImport") clearVoiceImport();
   else if (action === "copyPlaudHoshitoriSkill") copyPlaudHoshitoriSkill();
@@ -13380,6 +13560,10 @@ try {
   if (urlView === "feedback" && !isMemberMode) currentView = "feedback";
   render();
   window.addEventListener("resize", function() { fitGridColumns(); initLegacyGridScroll(); }, false);
+  setInterval(function() {
+    if (isMemberMode || document.visibilityState === "hidden") return;
+    applyDueVoiceHoshitori();
+  }, 60000);
   if (isMemberMode) {
     setTimeout(function() { initMemberCloud(); }, 50);
   } else {
@@ -13467,7 +13651,7 @@ function memberCloudRefreshNow() {
 }
 
 async function initCloud() {
-  if (!ghReady()) { setSyncState("off"); return; }
+  if (!ghReady()) { setSyncState("off"); applyDueVoiceHoshitori(); return; }
   initCloudSyncLifecycle();
   setSyncState("syncing");
   try {
@@ -13487,6 +13671,7 @@ async function initCloud() {
     try {
       await syncAttendanceSnapshotAfterCloudPull({ createMissing: false });
     } catch (snapErr) {}
+    applyDueVoiceHoshitori();
     // 削除マーカーが残っている場合、履歴から自動復旧を一度試みる
     var needsRecovery = ensureDeletedRosterIds(state).length > 0 || !!(state.deletedRosterBackup && Object.keys(state.deletedRosterBackup).length);
     if (needsRecovery && !reviewedHistoryRecoveryTried) {
@@ -13500,6 +13685,7 @@ async function initCloud() {
     }
   } catch (e) {
     setSyncState("error", String(e.message || e));
+    applyDueVoiceHoshitori();
   }
 }
 </script>
