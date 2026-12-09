@@ -5492,7 +5492,7 @@ function parseVoiceHoshitori(text, leagues, opts) {
           row.status = "overwrite";
           row.note = voiceExistingPhrase(resolved.league, existing);
           row.applyable = true;
-          row.checked = false;
+          row.checked = true;
         } else {
           row.status = "new";
           row.note = "";
@@ -11559,7 +11559,7 @@ function renderVoiceImportCard() {
   var openAttr = (voiceImportDraft || voiceImportPreview) ? " open" : "";
   return '<details class="card no-print voice-import-card"' + openAttr + '>' +
     '<summary class="card-title">🎙 音声から星取を入れる</summary>' +
-    '<p class="voice-import-lead">試合結果のメモを置いておくと、日本時間23時に空いているマスへ入ります。すでに入っている結果は置き換えません。23時にページを閉じていても、次に開いたときに入ります。</p>' +
+    '<p class="voice-import-lead">試合結果のメモを置いておくと、日本時間23時に星取へ入ります。すでに結果があるマスは、メモの内容で置き換えます。23時にページを閉じていても、次に開いたときに入ります。</p>' +
     renderVoiceInboxStatus() +
     archiveNote +
     '<textarea id="voiceImportText" class="voice-import-text" rows="6" placeholder="【星取】&#10;リーグ：プレリーグ&#10;&#10;ひかる 一本勝 だいと">' +
@@ -11630,7 +11630,7 @@ function applyVoiceImport() {
     leagueIds[row.leagueId] = true;
   });
   if (!n) {
-    showToast("入れる試合がありません。新規の行にチェックが付いているか見てください");
+    showToast("入れる試合がありません。チェックが付いているか見てください");
     return;
   }
   var ids = Object.keys(leagueIds);
@@ -11725,7 +11725,7 @@ function renderVoiceInboxStatus() {
     var lp = voiceJstParts(last.at);
     lastHtml = '<p class="voice-import-lead">前回の23時更新: ' +
       (lp.m + 1) + "/" + lp.d + " " + String(lp.h).padStart(2, "0") + ":" + String(lp.min).padStart(2, "0") +
-      "（日本時間） · 新規 " + (last.added || 0) + "件" +
+      "（日本時間） · 新規 " + (last.added || 0) + "件 · 上書き " + (last.overwritten || 0) + "件" +
       (last.note ? " · " + esc(last.note) : "") + "</p>";
   }
   if (!inbox.length) {
@@ -11734,7 +11734,7 @@ function renderVoiceInboxStatus() {
   var rows = inbox.map(function(item) {
     var line = String(item.text || "").trim().split("\n")[0] || "（空）";
     return '<div class="voice-import-row"><span><span>' + esc(line) + '</span>' +
-      '<span class="voice-import-note ok">' + esc(voiceDueLabel(item.addedAt, now)) + " に空マスへ入れる</span></span>" +
+      '<span class="voice-import-note ok">' + esc(voiceDueLabel(item.addedAt, now)) + " に入れる。入っていれば上書き</span></span>" +
       '<button type="button" class="btn btn-ghost btn-sm" data-action="removeVoiceQueue" data-voice-queue-id="' + esc(item.id) + '">外す</button></div>';
   }).join("");
   return lastHtml + '<div class="voice-import-summary">23時待ち ' + inbox.length + "件</div>" + rows;
@@ -11783,13 +11783,14 @@ function liveLeagueById(id) {
 var voiceNightlyRunning = false;
 
 function applyDueVoiceHoshitori() {
-  if (isMemberMode || voiceNightlyRunning || !state) return { added: 0, notes: 0 };
+  if (isMemberMode || voiceNightlyRunning || !state) return { added: 0, overwritten: 0, notes: 0 };
   var inbox = ensureVoiceInbox();
   var now = Date.now();
   var due = inbox.filter(function(item) { return item && item.text && voiceDueAt(item.addedAt) <= now; });
-  if (!due.length) return { added: 0, notes: 0 };
+  if (!due.length) return { added: 0, overwritten: 0, notes: 0 };
   voiceNightlyRunning = true;
   var added = 0;
+  var overwritten = 0;
   var skipped = 0;
   var sawNoLeague = false;
   var year = parseInt(state.fiscalYear, 10) || voiceJstParts(now).y;
@@ -11799,7 +11800,8 @@ function applyDueVoiceHoshitori() {
     var playedAt = voiceDueAt(item.addedAt);
     rows.forEach(function(row) {
       if (row.status === "no-league") sawNoLeague = true;
-      if (row.status !== "new" || !row.leagueId || !row.aId || !row.bId || !row.r) {
+      var replace = row.status === "new" || row.status === "overwrite";
+      if (!replace || !row.leagueId || !row.aId || !row.bId || !row.r) {
         if (row && row.raw) skipped++;
         return;
       }
@@ -11810,24 +11812,27 @@ function applyDueVoiceHoshitori() {
         ? { r: "draw", w: null, playedAt: playedAt }
         : { r: row.r, w: row.winnerId, playedAt: playedAt };
       setResult(league, row.aId, row.bId, result);
-      added++;
+      if (row.status === "overwrite") overwritten++;
+      else added++;
       leagueTouched = row.leagueId;
     });
   });
   var dueIds = {};
   due.forEach(function(item) { dueIds[item.id] = true; });
   state.voiceHoshitoriInbox = inbox.filter(function(item) { return item && !dueIds[item.id]; });
+  var total = added + overwritten;
   state.voiceHoshitoriLastRun = {
     at: now,
     added: added,
-    note: added ? "" : (sawNoLeague ? "リーグ名が無いので入りませんでした" : "新しい空マスはありませんでした")
+    overwritten: overwritten,
+    note: total ? "" : (sawNoLeague ? "リーグ名が無いので入りませんでした" : "入れる試合はありませんでした")
   };
-  if (added && leagueTouched && !viewingArchiveId) currentLeagueId = leagueTouched;
+  if (total && leagueTouched && !viewingArchiveId) currentLeagueId = leagueTouched;
   voiceNightlyRunning = false;
   saveState(true);
   render();
-  showToast(added ? ("23時の更新で星取を" + added + "件入れました ✓") : "23時の更新: 新しく入る試合はありませんでした", { type: "ok", duration: 4000 });
-  return { added: added, notes: due.length, skipped: skipped };
+  showToast(total ? ("23時の更新で星取を" + total + "件入れました ✓") : "23時の更新: 入れる試合はありませんでした", { type: "ok", duration: 4000 });
+  return { added: added, overwritten: overwritten, notes: due.length, skipped: skipped };
 }
 
 function renderSeasonSettings() {
