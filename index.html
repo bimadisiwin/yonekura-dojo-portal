@@ -6605,16 +6605,22 @@ function renderMyProgressMessageHistory(member) {
   var messages = getMemberMessageEntries(member);
   if (!messages.length) return "";
   var cur = getCurrentPeriodKey();
-  var published = getMemberSeasonComment(member, cur);
-  var publishedText = published ? stripSeasonHeaderFromComment(published.text) : "";
-  var items = messages.map(function(r) {
+  // 「先生からのメッセージ」に出している最新は履歴に含めない（重複表示を防ぐ）
+  var instructorMsg = getInstructorMessageForMember(member);
+  var latestText = instructorMsg ? stripSeasonHeaderFromComment(instructorMsg.text) : "";
+  var history = messages.filter(function(r) {
+    var text = stripSeasonHeaderFromComment(r.memo || "");
+    if (!text) return false;
+    if (latestText && text === latestText) return false;
+    return true;
+  });
+  if (!history.length) return "";
+  var items = history.map(function(r) {
     var text = stripSeasonHeaderFromComment(r.memo || "");
     var pk = r.periodKey || cur;
-    var isPub = pk === cur && publishedText && text === publishedText;
     return '<div class="my-progress-msg-item">' +
       '<div class="my-progress-msg-meta">' + esc(formatSeasonLabelFromPeriodKey(pk) || "") +
       " ・ " + esc(formatConfirmDate(r.at)) +
-      (isPub ? " ・ いまのメッセージ" : "") +
       "</div>" +
       '<div class="my-progress-comment-body" style="margin-top:4px">' + esc(text) + "</div>" +
       "</div>";
