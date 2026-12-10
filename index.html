@@ -1188,6 +1188,32 @@ body.member-mode .grid-table tbody th {
   border: 1.5px solid var(--line); font-size: var(--fluid-text-md);
   background: var(--bg); color: var(--ink); width: 100%; min-height: var(--fluid-touch);
 }
+.voice-import-card > summary { cursor: pointer; }
+.voice-import-card > summary::-webkit-details-marker { display: none; }
+.voice-import-lead { font-size: .72rem; color: var(--muted); line-height: 1.5; margin: -4px 0 10px; }
+.voice-import-text {
+  width: 100%; min-height: 140px; box-sizing: border-box; resize: vertical;
+  font-size: 16px; line-height: 1.5; padding: 8px;
+  border: 1px solid var(--line); border-radius: 8px;
+  font-family: inherit; color: var(--ink); background: #fff;
+}
+.voice-import-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.voice-import-summary { font-size: .78rem; font-weight: 700; margin: 12px 0 4px; line-height: 1.45; }
+.voice-import-row {
+  display: flex; gap: 8px; align-items: flex-start;
+  padding: 8px 0; border-top: 1px solid var(--line); font-size: .78rem; line-height: 1.45;
+}
+.voice-import-row input { margin-top: 3px; width: 18px; height: 18px; flex: 0 0 auto; }
+.voice-import-note { display: block; color: var(--muted); font-size: .68rem; font-weight: 700; }
+.voice-import-note.bad { color: var(--lose); }
+.voice-import-note.warn { color: var(--draw); }
+.voice-import-note.ok { color: var(--win); }
+.voice-import-stale { font-size: .72rem; color: var(--lose); font-weight: 700; margin-top: 8px; line-height: 1.45; }
+.voice-import-help { margin-top: 8px; font-size: .72rem; color: var(--muted); }
+.voice-import-help pre {
+  white-space: pre-wrap; font-family: inherit; font-size: .72rem;
+  background: var(--bg); border-radius: 8px; padding: 8px; margin: 6px 0 0; color: var(--ink);
+}
 .vs-display {
   text-align: center; font-size: var(--fluid-text-3xl); font-weight: 800;
   padding: var(--fluid-space-sm); color: var(--accent2);
@@ -2079,6 +2105,8 @@ let feedbackFilterMode = "all";
 let feedbackEditingMessageId = "";
 let feedbackComposingNew = false;
 let feedbackMessageHistoryMemberId = null;
+var voiceImportDraft = "";
+var voiceImportPreview = null;
 const FEEDBACK_ROSTER_KEY = "yonekura-feedback-roster";
 let memberCloudRefreshBound = false;
 let memberCloudRefreshInFlight = false;
@@ -4531,6 +4559,7 @@ function mergeCloudStates(local, remote) {
   mergeDeletedArchiveIdsInto(primary, secondary);
   mergeArchivesInto(primary, secondary);
   mergeSposuruSettingsInto(primary, secondary);
+  mergeVoiceInboxInto(primary, secondary);
   applyDeletedArchiveIds(primary);
   dropArchivesMatchingLiveSeason(primary);
   // ピンは現行側を維持（マージで消えないようにする）
@@ -4540,6 +4569,26 @@ function mergeCloudStates(local, remote) {
   // updatedAt は内容が変わったときだけ進める（Date.now() すると起動のたび空 push になる）
   primary.updatedAt = Math.max(local.updatedAt || 0, remote.updatedAt || 0);
   return normalizeState(primary);
+}
+
+function mergeVoiceInboxInto(primary, secondary) {
+  var map = {};
+  function take(item) {
+    if (!item || !item.id || !item.text) return;
+    var prev = map[item.id];
+    if (!prev) {
+      map[item.id] = { id: item.id, text: item.text, addedAt: item.addedAt || 0 };
+      return;
+    }
+    if ((item.addedAt || 0) && (item.addedAt || 0) < prev.addedAt) prev.addedAt = item.addedAt;
+    if ((item.addedAt || 0) >= (prev.addedAt || 0) && item.text) prev.text = item.text;
+  }
+  (primary.voiceHoshitoriInbox || []).forEach(take);
+  (secondary && secondary.voiceHoshitoriInbox || []).forEach(take);
+  primary.voiceHoshitoriInbox = Object.keys(map).map(function(k) { return map[k]; });
+  var a = primary.voiceHoshitoriLastRun;
+  var b = secondary && secondary.voiceHoshitoriLastRun;
+  if (b && (!a || (b.at || 0) > (a.at || 0))) primary.voiceHoshitoriLastRun = b;
 }
 
 function mergeResultsFromInto(base, source) {
@@ -4574,6 +4623,7 @@ function mergeCloudStatesRemoteFirst(local, remote) {
   mergeDeletedArchiveIdsInto(merged, secondary);
   mergeArchivesInto(merged, secondary);
   mergeSposuruSettingsInto(merged, secondary);
+  mergeVoiceInboxInto(merged, secondary);
   applyDeletedArchiveIds(merged);
   dropArchivesMatchingLiveSeason(merged);
   if (hasPinnedLiveSeason(picked.primary)) {
@@ -5009,6 +5059,470 @@ function stampResult(result) {
   if (!result) return null;
   return { r: result.r, w: result.w, playedAt: Date.now() };
 }
+
+/* VOICE_HOSHITORI_START */
+var PLAUD_HOSHITORI_SKILL = [
+  "あなたは柔道道場の星取表入力アシスタントです。録音の文字起こしから、リーグ戦の対戦結果だけを抜き出してください。",
+  "",
+  "目的",
+  "",
+  "道場ポータルの星取表に、そのまま貼り付けて反映できる記録にする。",
+  "",
+  "出力ルール",
+  "",
+  "1. 必ず次の形式だけを出力する。前置き・締め・説明は書かない。",
+  "",
+  "【星取】",
+  "リーグ：（プレリーグ／J1／J2／J3／JC／不明）",
+  "日付：（YYYY-MM-DD。分からなければ空欄）",
+  "",
+  "〈勝者の呼び名〉 一本勝 〈相手の呼び名〉",
+  "〈勝者の呼び名〉 優勢勝 〈相手の呼び名〉",
+  "〈呼び名〉 引分 〈呼び名〉",
+  "",
+  "2. 1試合1行。結果の語は「一本勝」「優勢勝」「引分」だけを使う。",
+  "3. 一本勝・優勢勝は、左が勝った人。引分はどちらが左でもよい。",
+  "4. 文字起こしに出た対戦だけ書く。聞こえない試合を推測で作らない。勝った人が分からない行は書かない。",
+  "5. 名前は聞こえた呼び名のまま。ひらがなにできるときはひらがな。漢字のままでも、聞き取れた字のまま残す。呼び名・合言葉があればそれを使う。",
+  "6. 同じ呼び名の人が複数いそうなとき（例：だいと大／だいと小）は、聞こえた区別を名前に残す。区別が分からなければ、その行の先頭を「要確認：」にする。",
+  "7. 名前が片方でも聞き取れない試合は「（名前不明）」と書き、分かった側の名前は残す。",
+  "8. リーグが途中で変わったら、もう一度【星取】から書き直す。",
+  "9. 指導の良し悪し、次にやること、感想は書かない。星取にならない会話は捨てる。",
+  "10. 日本語で書く。",
+  "",
+  "言い方の対応",
+  "",
+  "- 一本、一本勝ち、抑え込み、参った → 一本勝",
+  "- 優勢、判定、僅差、旗判定 → 優勢勝",
+  "- 引き分け、ドロー、互角で分けた → 引分",
+  "- 「AがBに一本」→ A 一本勝 B",
+  "",
+  "出力例（説明用。実際の出力にこの例を混ぜない）",
+  "",
+  "【星取】",
+  "リーグ：プレリーグ",
+  "日付：2026-12-09",
+  "",
+  "ひかる 一本勝 だいと",
+  "えな 優勢勝 るあ",
+  "そうすけ 引分 ゆいか",
+  "",
+  "入力",
+  "",
+  "以下の文字起こしから星取だけを抜き出してください。"
+].join("\n");
+
+var VOICE_RESULT_TOKENS = ["一本勝ち", "一本勝", "優勢勝ち", "優勢勝", "引き分け", "引分け", "引分", "ドロー", "一本", "優勢", "判定", "分け", "◎", "○", "△"];
+
+function voiceKataToHira(s) {
+  return String(s || "").replace(/[\u30A1-\u30F6]/g, function(ch) {
+    return String.fromCharCode(ch.charCodeAt(0) - 0x60);
+  });
+}
+
+function voicePrepText(text) {
+  var s = String(text || "").replace(/\r\n/g, "\n").replace(/\u3000/g, " ");
+  if (typeof s.normalize === "function") {
+    try { s = s.normalize("NFKC"); } catch (e) {}
+  }
+  return s;
+}
+
+function voiceNormalizeName(name) {
+  var s = voiceKataToHira(voicePrepText(name));
+  s = s.replace(/[\s]+/g, "");
+  s = s.replace(/[（(]([^）)]*)[）)]/g, "$1");
+  s = s.replace(/(さん|くん|ちゃん|君|様|選手|です|でした|だった|ました)$/g, "");
+  s = s.replace(/^(勝者|相手|負け)[:：]?/, "");
+  return s;
+}
+
+function voiceIsUnknownName(name) {
+  var n = voiceNormalizeName(name);
+  return !n || n === "名前不明" || n === "不明" || n === "なまえふめい";
+}
+
+function voiceLeagueKey(s) {
+  return voiceKataToHira(voicePrepText(s)).replace(/[\s]+/g, "").replace(/リーグ/g, "").toLowerCase();
+}
+
+function findLeagueByVoiceLabel(label, leagues) {
+  var key = voiceLeagueKey(label);
+  if (!key || key === "不明") return null;
+  var map = {
+    "プレ": "pre", "pre": "pre", "ぷれ": "pre",
+    "j1": "j1", "じぇい1": "j1",
+    "j2": "j2", "じぇい2": "j2",
+    "j3": "j3", "じぇい3": "j3",
+    "jc": "chu", "じぇーしー": "chu", "中学": "chu", "ちゅうがく": "chu"
+  };
+  var id = map[key] || "";
+  var i, league, nameKey;
+  if (id) {
+    for (i = 0; i < leagues.length; i++) {
+      if (leagues[i] && leagues[i].id === id) return leagues[i];
+    }
+  }
+  for (i = 0; i < leagues.length; i++) {
+    league = leagues[i];
+    if (!league) continue;
+    nameKey = voiceLeagueKey(league.name);
+    if (nameKey && (nameKey === key || nameKey.indexOf(key) === 0 || key.indexOf(nameKey) === 0)) return league;
+  }
+  return null;
+}
+
+function voiceResultKey(token) {
+  var t = String(token || "");
+  if (t === "◎" || t.indexOf("一本") === 0) return "ippon";
+  if (t === "○" || t.indexOf("優勢") === 0 || t === "判定") return "yusei";
+  if (t === "△" || t.indexOf("引") === 0 || t === "ドロー" || t === "分け") return "draw";
+  return "";
+}
+
+function parseVoiceResultToken(token) {
+  var t = String(token || "").replace(/\s+/g, "");
+  var i, word;
+  for (i = 0; i < VOICE_RESULT_TOKENS.length; i++) {
+    word = VOICE_RESULT_TOKENS[i];
+    if (t === word || t.indexOf(word) === 0) return voiceResultKey(word);
+  }
+  return "";
+}
+
+function voiceResultLabel(r) {
+  if (r === "ippon") return "一本勝";
+  if (r === "yusei") return "優勢勝";
+  if (r === "draw") return "引分";
+  return "";
+}
+
+function voiceParsePlayedAt(dateStr, year) {
+  var s = voicePrepText(dateStr).trim();
+  if (!s) return Date.now();
+  var m = s.match(/(\d{4})[\/.\-年](\d{1,2})[\/.\-月](\d{1,2})/);
+  if (!m) {
+    var md = s.match(/(\d{1,2})[\/.\-月](\d{1,2})/);
+    if (md) m = [null, String(year || new Date().getFullYear()), md[1], md[2]];
+  }
+  if (!m) return Date.now();
+  var dt = new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10), 12, 0, 0);
+  if (isNaN(dt.getTime())) return Date.now();
+  return dt.getTime();
+}
+
+function voiceNameClose(spoken, official) {
+  if (!spoken || !official) return "";
+  if (spoken === official) return "exact";
+  if (spoken.length < 2 || official.length < 2) return "";
+  if (official.indexOf(spoken) === 0 && official.length - spoken.length <= 2) return "prefix";
+  if (spoken.indexOf(official) === 0 && spoken.length - official.length <= 1) return "prefix";
+  return "";
+}
+
+function voicePlayerAliasList(p) {
+  var names = [];
+  if (p && p.name) names.push(p.name);
+  var root = (typeof state !== "undefined" && state) ? state : null;
+  if (root && p && p.rosterId && typeof findRosterMemberInState === "function") {
+    var m = findRosterMemberInState(root, p.rosterId);
+    if (m) {
+      if (m.name) names.push(m.name);
+      if (m.sposuruName) names.push(m.sposuruName);
+    }
+  }
+  return names;
+}
+
+function matchVoicePlayer(league, spoken) {
+  if (voiceIsUnknownName(spoken)) return { status: "unknown" };
+  var target = voiceNormalizeName(spoken);
+  if (!target) return { status: "unknown" };
+  var active = [];
+  var inactive = [];
+  (league.players || []).forEach(function(p) {
+    if (!p || !p.name) return;
+    if (p.active === false) inactive.push(p);
+    else active.push(p);
+  });
+  function pick(list) {
+    var exact = [];
+    var partial = [];
+    list.forEach(function(p) {
+      var aliases = voicePlayerAliasList(p);
+      var best = "";
+      aliases.forEach(function(alias) {
+        var kind = voiceNameClose(target, voiceNormalizeName(alias));
+        if (kind === "exact") best = "exact";
+        else if (kind === "prefix" && best !== "exact") best = "prefix";
+      });
+      if (best === "exact") exact.push(p);
+      else if (best === "prefix") partial.push(p);
+    });
+    if (exact.length === 1) return { status: "ok", player: exact[0] };
+    if (exact.length > 1) return { status: "ambiguous", candidates: exact };
+    if (partial.length === 1) return { status: "ok", player: partial[0] };
+    if (partial.length > 1) return { status: "ambiguous", candidates: partial };
+    return null;
+  }
+  var hit = pick(active);
+  if (hit) return hit;
+  var inactiveHit = pick(inactive);
+  if (inactiveHit && inactiveHit.status === "ok") return { status: "inactive", player: inactiveHit.player };
+  if (inactiveHit && inactiveHit.status === "ambiguous") return inactiveHit;
+  return { status: "missing" };
+}
+
+function voicePlayerNameById(league, id) {
+  var i, p;
+  var players = (league && league.players) || [];
+  for (i = 0; i < players.length; i++) {
+    p = players[i];
+    if (p && p.id === id) return p.name;
+  }
+  return "不明";
+}
+
+function voiceExistingPhrase(league, result) {
+  if (!result) return "";
+  if (result.r === "draw") return "いまは引分";
+  var winner = voicePlayerNameById(league, result.w);
+  return "いまは" + winner + "の" + (result.r === "ippon" ? "一本勝" : "優勢勝");
+}
+
+function voiceStripBullet(line) {
+  return String(line || "").replace(/^\s*(?:[-*・◆▶]|\d+[.、)])\s*/, "").trim();
+}
+
+function voiceSkipMetaLine(line) {
+  if (!line) return true;
+  if (/^【/.test(line)) return true;
+  if (/^(リーグ|クラス|会場|日付|日時|よかった|次)[:：]/.test(line)) return true;
+  if (/^※/.test(line)) return true;
+  return false;
+}
+
+function parseVoiceMatchLine(line) {
+  var raw = voiceStripBullet(voicePrepText(line).trim());
+  var needsConfirm = /^要確認[:：]/.test(raw);
+  raw = raw.replace(/^要確認[:：]\s*/, "");
+  if (voiceSkipMetaLine(raw)) return { skip: true };
+  var tokenSrc = VOICE_RESULT_TOKENS.join("|");
+  var resultRe = new RegExp(tokenSrc);
+  var m = raw.match(new RegExp("^(.+?)\\s+(" + tokenSrc + ")\\s+(.+)$"));
+  if (m) {
+    return {
+      a: m[1], b: m[3], r: parseVoiceResultToken(m[2]),
+      winnerSide: "a", needsConfirm: needsConfirm, raw: line
+    };
+  }
+  m = raw.match(new RegExp("^(.+?)が(" + tokenSrc + ")で(.+?)に"));
+  if (m) {
+    return {
+      a: m[1], b: m[3], r: parseVoiceResultToken(m[2]),
+      winnerSide: "a", needsConfirm: needsConfirm, raw: line
+    };
+  }
+  m = raw.match(new RegExp("^(.+?)が(.+?)に(" + tokenSrc + ")"));
+  if (m) {
+    return {
+      a: m[1], b: m[2], r: parseVoiceResultToken(m[3]),
+      winnerSide: "a", needsConfirm: needsConfirm, raw: line
+    };
+  }
+  m = raw.match(new RegExp("^(.+?)[、,]\\s*(.+?)に(" + tokenSrc + ")"));
+  if (m) {
+    return {
+      a: m[1], b: m[2], r: parseVoiceResultToken(m[3]),
+      winnerSide: "a", needsConfirm: needsConfirm, raw: line
+    };
+  }
+  m = raw.match(/^(.+?)(?:対|と)(.+?)(?:は|、|,)\s*(.+)$/);
+  if (m && resultRe.test(m[3])) {
+    var r = parseVoiceResultToken((m[3].match(resultRe) || [""])[0]);
+    var winnerSide = "";
+    if (r && r !== "draw") {
+      var restN = voiceNormalizeName(m[3]);
+      var aIn = restN.indexOf(voiceNormalizeName(m[1])) >= 0;
+      var bIn = restN.indexOf(voiceNormalizeName(m[2])) >= 0;
+      if (aIn && !bIn) winnerSide = "a";
+      else if (bIn && !aIn) winnerSide = "b";
+    }
+    return { a: m[1], b: m[2], r: r, winnerSide: winnerSide, needsConfirm: needsConfirm, raw: line };
+  }
+  return { bad: true, raw: line };
+}
+
+function voiceResolveLeague(label, leagues, fallbackLeagueId) {
+  var found = label ? findLeagueByVoiceLabel(label, leagues) : null;
+  if (found) return { league: found, unknownLabel: "" };
+  var key = voiceLeagueKey(label);
+  if (label && key && key !== "不明") return { league: null, unknownLabel: label };
+  var i;
+  for (i = 0; i < leagues.length; i++) {
+    if (leagues[i] && leagues[i].id === fallbackLeagueId) return { league: leagues[i], unknownLabel: "" };
+  }
+  return { league: null, unknownLabel: label || "" };
+}
+
+function parseVoiceHoshitori(text, leagues, opts) {
+  opts = opts || {};
+  leagues = leagues || [];
+  var year = opts.year || new Date().getFullYear();
+  var prepared = voicePrepText(text);
+  var lines = prepared.split("\n");
+  var blocks = [];
+  var cur = { leagueLabel: "", date: "", lines: [] };
+  function pushBlock() {
+    if (cur.leagueLabel || cur.date || cur.lines.length) blocks.push(cur);
+    cur = { leagueLabel: "", date: "", lines: [] };
+  }
+  lines.forEach(function(line) {
+    var t = voiceStripBullet(line.trim());
+    if (!t) return;
+    if (/^【星取/.test(t)) { pushBlock(); return; }
+    var lm = t.match(/^(?:リーグ|クラス)[:：]\s*(.*)$/);
+    if (lm) {
+      var classLabel = lm[1].trim();
+      var asLeague = findLeagueByVoiceLabel(classLabel, leagues);
+      var isLeagueLine = /^リーグ[:：]/.test(t);
+      if (!isLeagueLine && !asLeague) return;
+      if (cur.lines.length) pushBlock();
+      cur.leagueLabel = classLabel;
+      return;
+    }
+    var dm = t.match(/^日付[:：]\s*(.*)$/);
+    if (dm) { cur.date = dm[1].trim(); return; }
+    if (voiceSkipMetaLine(t)) return;
+    cur.lines.push(t);
+  });
+  pushBlock();
+
+  var rows = [];
+  blocks.forEach(function(block) {
+    var resolved = voiceResolveLeague(block.leagueLabel, leagues, opts.fallbackLeagueId || "");
+    var playedAt = voiceParsePlayedAt(block.date, year);
+    block.lines.forEach(function(line) {
+      var parsed = parseVoiceMatchLine(line);
+      if (!parsed || parsed.skip) return;
+      var row = {
+        id: "v" + rows.length,
+        raw: line,
+        leagueId: resolved.league ? resolved.league.id : "",
+        leagueName: resolved.league ? resolved.league.name : "",
+        r: parsed.r || "",
+        aId: "",
+        bId: "",
+        winnerId: "",
+        phrase: line,
+        status: "bad",
+        note: "",
+        applyable: false,
+        checked: false,
+        playedAt: playedAt
+      };
+      if (parsed.bad || !parsed.r) {
+        row.note = "試合の行として読めません";
+        rows.push(row);
+        return;
+      }
+      if (!resolved.league) {
+        row.status = "no-league";
+        row.note = resolved.unknownLabel
+          ? ("リーグ「" + resolved.unknownLabel + "」がありません")
+          : "リーグが分かりません";
+        row.phrase = voiceNormalizeName(parsed.a) + " " + voiceResultLabel(parsed.r) + " " + voiceNormalizeName(parsed.b);
+        rows.push(row);
+        return;
+      }
+      var hitA = matchVoicePlayer(resolved.league, parsed.a);
+      var hitB = matchVoicePlayer(resolved.league, parsed.b);
+      function namesOf(hit) {
+        return (hit.candidates || []).map(function(p) { return p.name; }).join("・");
+      }
+      if (hitA.status === "unknown" || hitB.status === "unknown") {
+        row.status = "unknown";
+        row.note = "名前が聞き取れていません";
+      } else if (hitA.status === "ambiguous" || hitB.status === "ambiguous") {
+        row.status = "ambiguous";
+        var who = [];
+        if (hitA.status === "ambiguous") who.push(voiceNormalizeName(parsed.a) + "（" + namesOf(hitA) + "）");
+        if (hitB.status === "ambiguous") who.push(voiceNormalizeName(parsed.b) + "（" + namesOf(hitB) + "）");
+        row.note = "名前が複数います: " + who.join("、");
+      } else if (hitA.status === "inactive" || hitB.status === "inactive") {
+        row.status = "inactive";
+        row.note = "未参加の選手です";
+      } else if (hitA.status !== "ok" || hitB.status !== "ok") {
+        row.status = "missing";
+        var missing = [];
+        if (hitA.status !== "ok") missing.push(voiceNormalizeName(parsed.a) || line);
+        if (hitB.status !== "ok") missing.push(voiceNormalizeName(parsed.b) || line);
+        row.note = missing.join("・") + "は" + resolved.league.name + "にいません";
+      } else if (hitA.player.id === hitB.player.id) {
+        row.status = "bad";
+        row.note = "同じ選手同士になっています";
+      } else if (parsed.r !== "draw" && parsed.winnerSide !== "a" && parsed.winnerSide !== "b") {
+        row.status = "nowinner";
+        row.aId = hitA.player.id;
+        row.bId = hitB.player.id;
+        row.note = "勝った人が分かりません";
+        row.phrase = hitA.player.name + " 対 " + hitB.player.name;
+      } else {
+        var winner = parsed.r === "draw" ? null : (parsed.winnerSide === "b" ? hitB.player : hitA.player);
+        var left = winner || hitA.player;
+        var right = winner ? (winner.id === hitA.player.id ? hitB.player : hitA.player) : hitB.player;
+        row.aId = hitA.player.id;
+        row.bId = hitB.player.id;
+        row.winnerId = winner ? winner.id : "";
+        row.phrase = parsed.r === "draw"
+          ? (hitA.player.name + " 引分 " + hitB.player.name)
+          : (left.name + " " + voiceResultLabel(parsed.r) + " " + right.name);
+        var key = [hitA.player.id, hitB.player.id].sort().join("|");
+        var existing = resolved.league.results ? resolved.league.results[key] : null;
+        var same = existing && existing.r === parsed.r && (parsed.r === "draw" || existing.w === row.winnerId);
+        if (parsed.needsConfirm) {
+          row.status = "confirm";
+          row.note = "区別が付いていません";
+          row.applyable = true;
+        } else if (same) {
+          row.status = "same";
+          row.note = "すでに同じ結果です";
+          row.applyable = true;
+        } else if (existing) {
+          row.status = "overwrite";
+          row.note = voiceExistingPhrase(resolved.league, existing);
+          row.applyable = true;
+          row.checked = true;
+        } else {
+          row.status = "new";
+          row.note = "";
+          row.applyable = true;
+          row.checked = true;
+        }
+      }
+      if (!row.phrase) row.phrase = line;
+      rows.push(row);
+    });
+  });
+
+  var seen = {};
+  var i, row, pairKeyId;
+  for (i = rows.length - 1; i >= 0; i--) {
+    row = rows[i];
+    if (!row.applyable || !row.aId || !row.bId) continue;
+    pairKeyId = row.leagueId + "|" + [row.aId, row.bId].sort().join("|");
+    if (seen[pairKeyId]) {
+      row.status = "superseded";
+      row.note = "同じ貼り付けのあとの行を使います";
+      row.applyable = false;
+      row.checked = false;
+    } else {
+      seen[pairKeyId] = true;
+    }
+  }
+  return rows;
+}
+/* VOICE_HOSHITORI_END */
 
 function resultSymbol(playerId, result) {
   if (!result) return "";
@@ -10989,6 +11503,344 @@ function renderGrid(league, sorted, opts) {
   </div>`;
 }
 
+function voiceImportStatusNoteClass(status) {
+  if (status === "new") return "ok";
+  if (status === "same") return "ok";
+  if (status === "overwrite" || status === "confirm") return "warn";
+  return "bad";
+}
+
+function voiceImportStatusLabel(status) {
+  if (status === "new") return "新規";
+  if (status === "same") return "変更なし";
+  if (status === "overwrite") return "上書き";
+  if (status === "confirm") return "要確認";
+  if (status === "ambiguous") return "名前が複数";
+  if (status === "missing") return "リーグにいない";
+  if (status === "unknown") return "名前不明";
+  if (status === "inactive") return "未参加";
+  if (status === "no-league") return "リーグ不明";
+  if (status === "nowinner") return "勝者不明";
+  if (status === "superseded") return "あとの行を採用";
+  return "読めない";
+}
+
+function renderVoiceImportCard() {
+  if (isMemberMode) return "";
+  var previewHtml = "";
+  if (voiceImportPreview && voiceImportPreview.rows) {
+    var rows = voiceImportPreview.rows;
+    var nNew = 0, nOver = 0, nConfirm = 0, nSkip = 0;
+    rows.forEach(function(row) {
+      if (row.status === "new") nNew++;
+      else if (row.status === "overwrite") nOver++;
+      else if (row.status === "confirm") nConfirm++;
+      else if (row.status !== "same") nSkip++;
+    });
+    var stale = voiceImportDraft !== voiceImportPreview.source;
+    var list = rows.map(function(row) {
+      var box = row.applyable
+        ? '<input type="checkbox" data-voice-apply="' + esc(row.id) + '"' + (row.checked ? " checked" : "") + ">"
+        : '<span style="width:18px;flex:0 0 auto"></span>';
+      var league = row.leagueName ? (esc(row.leagueName) + " · ") : "";
+      return '<label class="voice-import-row">' + box +
+        '<span><span>' + league + esc(row.phrase) + "</span>" +
+        '<span class="voice-import-note ' + voiceImportStatusNoteClass(row.status) + '">' +
+        esc(voiceImportStatusLabel(row.status) + (row.note ? " · " + row.note : "")) +
+        "</span></span></label>";
+    }).join("");
+    previewHtml =
+      (stale ? '<div class="voice-import-stale">貼り付けが変わっています。もう一度「内容を確認」を押してください。</div>' : "") +
+      '<div class="voice-import-summary">新規 ' + nNew + " / 上書き " + nOver + " / 要確認 " + nConfirm + " / 入らない " + nSkip + "</div>" +
+      list +
+      '<div class="voice-import-actions">' +
+      '<button type="button" class="btn btn-primary btn-block" data-action="queueVoiceImport">この内容を23時の更新に入れる</button>' +
+      '<button type="button" class="btn btn-ghost btn-block" data-action="applyVoiceImport"' + (stale ? " disabled" : "") + ">チェックした試合を今すぐ入れる</button>" +
+      '<button type="button" class="btn btn-ghost btn-block" data-action="clearVoiceImport">閉じる</button>' +
+      "</div>";
+  }
+  var archiveNote = isReadonly()
+    ? '<p class="voice-import-lead">表示中のアーカイブの星取表に入ります。</p>'
+    : "";
+  var openAttr = (voiceImportDraft || voiceImportPreview) ? " open" : "";
+  return '<details class="card no-print voice-import-card"' + openAttr + '>' +
+    '<summary class="card-title">🎙 音声から星取を入れる</summary>' +
+    '<p class="voice-import-lead">試合結果のメモを置いておくと、日本時間23時に星取へ入ります。すでに結果があるマスは、メモの内容で置き換えます。23時にページを閉じていても、次に開いたときに入ります。</p>' +
+    renderVoiceInboxStatus() +
+    archiveNote +
+    '<textarea id="voiceImportText" class="voice-import-text" rows="6" placeholder="【星取】&#10;リーグ：プレリーグ&#10;&#10;ひかる 一本勝 だいと">' +
+    esc(voiceImportDraft) + "</textarea>" +
+    '<div class="voice-import-actions">' +
+    '<button type="button" class="btn btn-primary btn-block" data-action="queueVoiceImport">23時の更新に入れる</button>' +
+    '<button type="button" class="btn btn-ghost btn-block" data-action="previewVoiceImport">内容を確認</button>' +
+    '<button type="button" class="btn btn-ghost btn-block" data-action="copyPlaudHoshitoriSkill">Plaud用スキルをコピー</button>' +
+    "</div>" +
+    '<details class="voice-import-help"><summary>貼る形</summary><pre>【星取】\nリーグ：プレリーグ\n日付：2026-12-09\n\nひかる 一本勝 だいと\nえな 優勢勝 るあ\nそうすけ 引分 ゆいか</pre></details>' +
+    previewHtml +
+    "</details>";
+}
+
+function previewVoiceImport() {
+  if (isMemberMode) return;
+  var ta = document.getElementById("voiceImportText");
+  var text = ta ? ta.value : voiceImportDraft;
+  voiceImportDraft = text;
+  if (!String(text || "").trim()) {
+    voiceImportPreview = null;
+    showToast("星取のメモを貼り付けてください");
+    render();
+    return;
+  }
+  var leagues = getActiveContext().leagues || [];
+  var year = parseInt(state && state.fiscalYear, 10);
+  if (!year) year = new Date().getFullYear();
+  var rows = parseVoiceHoshitori(text, leagues, {
+    fallbackLeagueId: currentLeagueId || "",
+    year: year
+  });
+  if (!rows.length) {
+    voiceImportPreview = null;
+    showToast("試合の行が見つかりません");
+    render();
+    return;
+  }
+  voiceImportPreview = { source: text, rows: rows };
+  render();
+}
+
+function applyVoiceImport() {
+  if (isMemberMode) return;
+  if (!voiceImportPreview || !voiceImportPreview.rows) return;
+  if (voiceImportDraft !== voiceImportPreview.source) {
+    showToast("貼り付けが変わっています。もう一度内容を確認してください");
+    return;
+  }
+  var checked = {};
+  var boxes = document.querySelectorAll("[data-voice-apply]");
+  Array.prototype.forEach.call(boxes, function(el) {
+    if (el.checked) checked[el.getAttribute("data-voice-apply")] = true;
+  });
+  var n = 0;
+  var leagueIds = {};
+  voiceImportPreview.rows.forEach(function(row) {
+    if (!checked[row.id] || !row.applyable) return;
+    if (!row.leagueId || !row.aId || !row.bId || !row.r) return;
+    if (row.r !== "draw" && !row.winnerId) return;
+    var league = getLeague(row.leagueId);
+    if (!league) return;
+    var result = row.r === "draw"
+      ? { r: "draw", w: null, playedAt: row.playedAt }
+      : { r: row.r, w: row.winnerId, playedAt: row.playedAt };
+    setResult(league, row.aId, row.bId, result);
+    n++;
+    leagueIds[row.leagueId] = true;
+  });
+  if (!n) {
+    showToast("入れる試合がありません。チェックが付いているか見てください");
+    return;
+  }
+  var ids = Object.keys(leagueIds);
+  if (ids.length === 1) currentLeagueId = ids[0];
+  saveState(true);
+  var kept = voiceImportDraft;
+  voiceImportPreview = null;
+  voiceImportDraft = kept;
+  render();
+  showToast("星取を" + n + "件入れました ✓");
+}
+
+function clearVoiceImport() {
+  voiceImportDraft = "";
+  voiceImportPreview = null;
+  render();
+}
+
+function copyPlaudHoshitoriSkill() {
+  var text = PLAUD_HOSHITORI_SKILL;
+  function done(ok) {
+    showToast(ok ? "Plaud用スキルをコピーしました" : "コピーできませんでした。画面のスキル文を選んでコピーしてください", { type: ok ? "ok" : "warn", duration: 2800 });
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function() { done(true); }).catch(function() {
+      copyPlaudHoshitoriSkillFallback(text, done);
+    });
+  } else {
+    copyPlaudHoshitoriSkillFallback(text, done);
+  }
+}
+
+function copyPlaudHoshitoriSkillFallback(text, done) {
+  var ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "readonly");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  var ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  done(!!ok);
+}
+
+function voiceInboxId(text) {
+  var s = String(text || "").replace(/\r\n/g, "\n").trim();
+  var h = 0;
+  var i;
+  for (i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return "vh-" + (h >>> 0).toString(16) + "-" + s.length;
+}
+
+function voiceJstParts(ms) {
+  var jst = new Date((ms || 0) + 9 * 60 * 60 * 1000);
+  return { y: jst.getUTCFullYear(), m: jst.getUTCMonth(), d: jst.getUTCDate(), h: jst.getUTCHours(), min: jst.getUTCMinutes() };
+}
+
+function voice2300Jst(y, m, d) {
+  return Date.UTC(y, m, d, 14, 0, 0);
+}
+
+function voiceDueAt(addedAt) {
+  var p = voiceJstParts(addedAt || 0);
+  var boundary = voice2300Jst(p.y, p.m, p.d);
+  if ((addedAt || 0) >= boundary) boundary = voice2300Jst(p.y, p.m, p.d + 1);
+  return boundary;
+}
+
+function voiceDueLabel(addedAt, now) {
+  var due = voiceDueAt(addedAt);
+  var today = voiceJstParts(now || Date.now());
+  var dueP = voiceJstParts(due);
+  if (dueP.y === today.y && dueP.m === today.m && dueP.d === today.d) return "今日 23:00";
+  var tomorrow = voiceJstParts(voice2300Jst(today.y, today.m, today.d) + 60 * 60 * 1000);
+  if (dueP.y === tomorrow.y && dueP.m === tomorrow.m && dueP.d === tomorrow.d) return "明日 23:00";
+  return dueP.y + "/" + (dueP.m + 1) + "/" + dueP.d + " 23:00";
+}
+
+function ensureVoiceInbox() {
+  if (!state.voiceHoshitoriInbox || !Array.isArray(state.voiceHoshitoriInbox)) state.voiceHoshitoriInbox = [];
+  return state.voiceHoshitoriInbox;
+}
+
+function renderVoiceInboxStatus() {
+  var inbox = (state && state.voiceHoshitoriInbox) || [];
+  var now = Date.now();
+  var last = state && state.voiceHoshitoriLastRun;
+  var lastHtml = "";
+  if (last && last.at) {
+    var lp = voiceJstParts(last.at);
+    lastHtml = '<p class="voice-import-lead">前回の23時更新: ' +
+      (lp.m + 1) + "/" + lp.d + " " + String(lp.h).padStart(2, "0") + ":" + String(lp.min).padStart(2, "0") +
+      "（日本時間） · 新規 " + (last.added || 0) + "件 · 上書き " + (last.overwritten || 0) + "件" +
+      (last.note ? " · " + esc(last.note) : "") + "</p>";
+  }
+  if (!inbox.length) {
+    return lastHtml + '<p class="voice-import-lead">23時待ちのメモはありません。</p>';
+  }
+  var rows = inbox.map(function(item) {
+    var line = String(item.text || "").trim().split("\n")[0] || "（空）";
+    return '<div class="voice-import-row"><span><span>' + esc(line) + '</span>' +
+      '<span class="voice-import-note ok">' + esc(voiceDueLabel(item.addedAt, now)) + " に入れる。入っていれば上書き</span></span>" +
+      '<button type="button" class="btn btn-ghost btn-sm" data-action="removeVoiceQueue" data-voice-queue-id="' + esc(item.id) + '">外す</button></div>';
+  }).join("");
+  return lastHtml + '<div class="voice-import-summary">23時待ち ' + inbox.length + "件</div>" + rows;
+}
+
+function queueVoiceImport() {
+  if (isMemberMode) return;
+  var ta = document.getElementById("voiceImportText");
+  var text = ta ? ta.value : voiceImportDraft;
+  voiceImportDraft = text;
+  text = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!text) {
+    showToast("星取のメモを貼り付けてください");
+    return;
+  }
+  var inbox = ensureVoiceInbox();
+  var id = voiceInboxId(text);
+  var found = false;
+  var i;
+  for (i = 0; i < inbox.length; i++) {
+    if (inbox[i] && inbox[i].id === id) { found = true; break; }
+  }
+  if (!found) inbox.push({ id: id, text: text, addedAt: Date.now() });
+  saveState(true);
+  previewVoiceImport();
+  showToast(found ? "同じメモはすでに23時待ちです" : ("23時の更新に入れました（" + voiceDueLabel(Date.now()) + "）"), { type: "ok", duration: 3200 });
+}
+
+function removeVoiceQueue(id) {
+  if (isMemberMode || !id) return;
+  state.voiceHoshitoriInbox = ensureVoiceInbox().filter(function(item) { return item && item.id !== id; });
+  saveState(true);
+  render();
+  showToast("23時の更新から外しました");
+}
+
+function liveLeagueById(id) {
+  var leagues = (state && state.leagues) || [];
+  var i;
+  for (i = 0; i < leagues.length; i++) {
+    if (leagues[i] && leagues[i].id === id) return leagues[i];
+  }
+  return null;
+}
+
+var voiceNightlyRunning = false;
+
+function applyDueVoiceHoshitori() {
+  if (isMemberMode || voiceNightlyRunning || !state) return { added: 0, overwritten: 0, notes: 0 };
+  var inbox = ensureVoiceInbox();
+  var now = Date.now();
+  var due = inbox.filter(function(item) { return item && item.text && voiceDueAt(item.addedAt) <= now; });
+  if (!due.length) return { added: 0, overwritten: 0, notes: 0 };
+  voiceNightlyRunning = true;
+  var added = 0;
+  var overwritten = 0;
+  var skipped = 0;
+  var sawNoLeague = false;
+  var year = parseInt(state.fiscalYear, 10) || voiceJstParts(now).y;
+  var leagueTouched = "";
+  due.forEach(function(item) {
+    var rows = parseVoiceHoshitori(item.text, state.leagues || [], { fallbackLeagueId: "", year: year });
+    var playedAt = voiceDueAt(item.addedAt);
+    rows.forEach(function(row) {
+      if (row.status === "no-league") sawNoLeague = true;
+      var replace = row.status === "new" || row.status === "overwrite";
+      if (!replace || !row.leagueId || !row.aId || !row.bId || !row.r) {
+        if (row && row.raw) skipped++;
+        return;
+      }
+      if (row.r !== "draw" && !row.winnerId) return;
+      var league = liveLeagueById(row.leagueId);
+      if (!league) return;
+      var result = row.r === "draw"
+        ? { r: "draw", w: null, playedAt: playedAt }
+        : { r: row.r, w: row.winnerId, playedAt: playedAt };
+      setResult(league, row.aId, row.bId, result);
+      if (row.status === "overwrite") overwritten++;
+      else added++;
+      leagueTouched = row.leagueId;
+    });
+  });
+  var dueIds = {};
+  due.forEach(function(item) { dueIds[item.id] = true; });
+  state.voiceHoshitoriInbox = inbox.filter(function(item) { return item && !dueIds[item.id]; });
+  var total = added + overwritten;
+  state.voiceHoshitoriLastRun = {
+    at: now,
+    added: added,
+    overwritten: overwritten,
+    note: total ? "" : (sawNoLeague ? "リーグ名が無いので入りませんでした" : "入れる試合はありませんでした")
+  };
+  if (total && leagueTouched && !viewingArchiveId) currentLeagueId = leagueTouched;
+  voiceNightlyRunning = false;
+  saveState(true);
+  render();
+  showToast(total ? ("23時の更新で星取を" + total + "件入れました ✓") : "23時の更新: 入れる試合はありませんでした", { type: "ok", duration: 4000 });
+  return { added: added, overwritten: overwritten, notes: due.length, skipped: skipped };
+}
+
 function renderSeasonSettings() {
   var chips = SEASON_DEFS.map(function(def) {
     var active = state.seasonKey === def.key ? " active" : "";
@@ -11291,6 +12143,7 @@ function render() {
     var standingsHtml = renderStandings(league, sorted);
     var gridHtml = renderGrid(league, sorted);
     main.innerHTML = printTitle + renderArchiveStandingsBanner() +
+      renderVoiceImportCard() +
       (isMemberMode ? standingsHtml + gridHtml : gridHtml + standingsHtml);
     initLegacyGridScroll();
   } else if (currentView === "settings") {
@@ -12559,6 +13412,12 @@ function handleAppTap(e) {
   else if (action === "adjustAttendance") adjustRosterAttendance(target.getAttribute("data-roster-id"), parseInt(target.getAttribute("data-delta"), 10) || 1);
   else if (action === "setMarubatsu") setMarubatsu(target.getAttribute("data-mb-cat"), target.getAttribute("data-mb-idx"), target.getAttribute("data-mb-val"));
   else if (action === "pasteSposuruCsv") pasteSposuruCsv();
+  else if (action === "previewVoiceImport") previewVoiceImport();
+  else if (action === "queueVoiceImport") queueVoiceImport();
+  else if (action === "removeVoiceQueue") removeVoiceQueue(target.getAttribute("data-voice-queue-id"));
+  else if (action === "applyVoiceImport") applyVoiceImport();
+  else if (action === "clearVoiceImport") clearVoiceImport();
+  else if (action === "copyPlaudHoshitoriSkill") copyPlaudHoshitoriSkill();
   else if (action === "applyAttendanceSnapshotNow") applyAttendanceSnapshotNow();
   else if (action === "resetRosterAttendanceAll") resetRosterAttendanceAll();
   else if (action === "dismissSposuruAlert") clearSposuruImportAlert();
@@ -12615,9 +13474,20 @@ function bindAppEvents() {
     if (Date.now() - lastTouchAt < 700) return;
     handleAppTap(e);
   }, false);
+  document.addEventListener("input", function(e) {
+    var t = e.target;
+    if (t && t.id === "voiceImportText") voiceImportDraft = t.value;
+  }, false);
   document.addEventListener("change", function(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.getAttribute("data-voice-apply") && voiceImportPreview && voiceImportPreview.rows) {
+      var voiceId = t.getAttribute("data-voice-apply");
+      voiceImportPreview.rows.forEach(function(row) {
+        if (row.id === voiceId) row.checked = !!t.checked;
+      });
+      return;
+    }
     if (t.getAttribute("data-set-rule")) setRule(t.getAttribute("data-set-rule"), t.value);
     else if (t.getAttribute("data-rename-player")) renamePlayer(t.getAttribute("data-rename-player"), t.value);
     else if (t.getAttribute("data-player-active")) setPlayerActive(t.getAttribute("data-player-active"), t.value === "1");
@@ -12701,6 +13571,10 @@ try {
   if (urlView === "feedback" && !isMemberMode) currentView = "feedback";
   render();
   window.addEventListener("resize", function() { fitGridColumns(); initLegacyGridScroll(); }, false);
+  setInterval(function() {
+    if (isMemberMode || document.visibilityState === "hidden") return;
+    applyDueVoiceHoshitori();
+  }, 60000);
   if (isMemberMode) {
     setTimeout(function() { initMemberCloud(); }, 50);
   } else {
@@ -12788,7 +13662,7 @@ function memberCloudRefreshNow() {
 }
 
 async function initCloud() {
-  if (!ghReady()) { setSyncState("off"); return; }
+  if (!ghReady()) { setSyncState("off"); applyDueVoiceHoshitori(); return; }
   initCloudSyncLifecycle();
   setSyncState("syncing");
   try {
@@ -12808,6 +13682,7 @@ async function initCloud() {
     try {
       await syncAttendanceSnapshotAfterCloudPull({ createMissing: false });
     } catch (snapErr) {}
+    applyDueVoiceHoshitori();
     // 削除マーカーが残っている場合、履歴から自動復旧を一度試みる
     var needsRecovery = ensureDeletedRosterIds(state).length > 0 || !!(state.deletedRosterBackup && Object.keys(state.deletedRosterBackup).length);
     if (needsRecovery && !reviewedHistoryRecoveryTried) {
@@ -12821,6 +13696,7 @@ async function initCloud() {
     }
   } catch (e) {
     setSyncState("error", String(e.message || e));
+    applyDueVoiceHoshitori();
   }
 }
 </script>
